@@ -7,11 +7,16 @@ namespace Latios.Psyshock
     internal static class TriangleTriangle
     {
         public static bool AreOverlapping(in TriangleCollider triangleA,
-                                         in RigidTransform aTransform,
-                                         in TriangleCollider triangleB,
-                                         in RigidTransform bTransform)
+                                          in RigidTransform aTransform,
+                                          in TriangleCollider triangleB,
+                                          in RigidTransform bTransform)
         {
-            return WithinDistance(in triangleA, in aTransform, in triangleB, in bTransform, 0f);
+            var triPointsA        = triangleA.AsSimdFloat3();
+            var triPointsB        = triangleB.AsSimdFloat3();
+            var shiftedTriPointsA = triPointsA - triPointsA.a;
+            var bInATransform     = math.InverseTransformFast(in aTransform, in bTransform);
+            var triPointsBinA     = simd.transform(bInATransform, triPointsB) - triPointsA.a;
+            return SAT.AreOverlapping(in shiftedTriPointsA, in triPointsBinA);
         }
 
         public static bool WithinDistance(in TriangleCollider triangleA,
@@ -57,32 +62,26 @@ namespace Latios.Psyshock
                                         in RigidTransform targetTriangleTransform,
                                         out ColliderCastResult result)
         {
-            var  castStartInverse             = math.inverse(castStart);
-            var  targetInCasterSpaceTransform = math.mul(castStartInverse, targetTriangleTransform);
-            var  castDirection                = math.rotate(castStartInverse, castEnd - castStart.pos);
-            var  normalizedCastDirection      = math.normalize(castDirection);
-            bool hit                          = Mpr.MprCastNoRoundness(triangleToCast,
-                                                                       targetTriangle,
-                                                                       in targetInCasterSpaceTransform,
-                                                                       normalizedCastDirection,
-                                                                       math.length(castDirection),
-                                                                       out float distanceOfImpact,
-                                                                       out bool somethingWentWrong);
-            InternalQueryTypeUtilities.CheckMprResolved(somethingWentWrong);
-            if (!hit || distanceOfImpact <= 0f)
+            var triPointsA          = triangleToCast.AsSimdFloat3();
+            var triPointsB          = targetTriangle.AsSimdFloat3();
+            var shiftedTriPointsA   = triPointsA - triPointsA.a;
+            var bInATransform       = math.InverseTransformFast(in castStart, in targetTriangleTransform);
+            var triPointsBinA       = simd.transform(bInATransform, triPointsB) - triPointsA.a;
+            var castDisplacement    = castEnd - castStart.pos;
+            var castDisplacementInA = math.InverseRotateFast(castStart.rot, castDisplacement);
+
+            if (!SAT.CastAllAxes(in shiftedTriPointsA, in triPointsBinA, castDisplacementInA, out float fraction))
             {
                 result = default;
                 return false;
             }
-
-            var castHitOffset       = math.rotate(castStart, normalizedCastDirection * distanceOfImpact);
             var casterHitTransform  = castStart;
-            casterHitTransform.pos += castHitOffset;
+            casterHitTransform.pos += castDisplacement * fraction;
             DistanceBetween(in triangleToCast, in casterHitTransform, in targetTriangle, in targetTriangleTransform, float.MaxValue, out var distanceResult);
 
             result = new ColliderCastResult
             {
-                distance                 = distanceOfImpact,
+                distance                 = fraction * math.length(castDisplacement),
                 hitpoint                 = distanceResult.hitpointA,
                 normalOnCaster           = distanceResult.normalA,
                 normalOnTarget           = distanceResult.normalB,
@@ -273,6 +272,192 @@ namespace Latios.Psyshock
 
             result.Add(distanceResult.hitpointB, distanceResult.distance);
             return result;
+        }
+
+        static class SAT
+        {
+            public unsafe struct SatResult
+            {
+                fixed float axes[12];  // aPlane is at index 3 and bPlane is at index 7. 11 repeats 7.
+                public float this[int index]
+                {
+                    get => axes[index];
+                    set => axes[index] = value;
+                }
+
+                public void LargestAxisAndIndex(out float separation, out int index)
+                {
+                    float4 a           = new float4(axes[0], axes[1], axes[2], axes[3]);
+                    float4 b           = new float4(axes[4], axes[5], axes[6], axes[7]);
+                    float4 c           = new float4(axes[8], axes[9], axes[10], axes[11]);
+                    int4   ai          = new int4(0, 1, 2, 3);
+                    int4   bi          = new int4(4, 5, 6, 7);
+                    int4   ci          = new int4(8, 9, 10, 11);
+                    bool4  bBeatsA     = b > a;
+                    float4 bestAB      = math.select(a, b, bBeatsA);
+                    int4   bestIndexAB = math.select(ai, bi, bBeatsA);
+                    bool4  cBeatsAb    = c > bestAB;
+                    float4 best4       = math.select(bestAB, c, cBeatsAb);
+                    int4   bestIndex4  = math.select(bestIndexAB, ci, cBeatsAb);
+                    separation         = math.cmax(best4);
+                    index              = bestIndex4[math.tzcnt(math.bitmask(separation == best4))];
+                }
+            }
+
+            public static SatResult TestAllAxes(in simdFloat3 triPointsA, in simdFloat3 triPointsB)
+            {
+                static void Assign(ref SatResult result, int offset, float4 axes)
+                {
+                    result[offset]     = axes.x;
+                    result[offset + 1] = axes.y;
+                    result[offset + 2] = axes.z;
+                    result[offset + 3] = axes.w;
+                }
+                static float4 ScaleValidate(float4 satResult, in simdFloat3 axes)
+                {
+                    float4 axesLengthSq  = simd.lengthsq(axes);
+                    bool4  valid         = axesLengthSq > PointRaySphere.kUnmeasurableLengthSqThreshold;
+                    satResult           *= math.rsqrt(axesLengthSq);
+                    return math.select(float.MinValue, satResult, valid);
+                }
+
+                simdFloat3 triEdgesA  = triPointsA.bcab - triPointsA;
+                simdFloat3 triEdgesB  = triPointsB.bcab - triPointsB;
+                float3     triNormalA = PointRayTriangle.PlaneUnnormalHighPrecisionFromPoints(in triPointsA);
+                float3     triNormalB = PointRayTriangle.PlaneUnnormalHighPrecisionFromPoints(in triPointsB);
+                SatResult  result     = default;
+                simdFloat3 axes03     = simd.cross(triEdgesA.a, triEdgesB);
+                axes03.d              = triNormalA;
+                Assign(ref result, 0, ScaleValidate(SatAxes(in axes03, in triPointsA, in triPointsB), in axes03));
+                simdFloat3 axes47 = simd.cross(triEdgesA.b, triEdgesB);
+                axes47.d          = triNormalB;
+                Assign(ref result, 4, ScaleValidate(SatAxes(in axes47, in triPointsA, in triPointsB), in axes47));
+                simdFloat3 axes811 = simd.cross(triEdgesA.c, triEdgesB);
+                Assign(ref result, 8, ScaleValidate(SatAxes(in axes811, in triPointsA, in triPointsB), in axes811));
+                result[11] = result[7];
+                return result;
+            }
+
+            public static bool AreOverlapping(in simdFloat3 triPointsA, in simdFloat3 triPointsB)
+            {
+                simdFloat3 triEdgesA  = triPointsA.bcab - triPointsA;
+                simdFloat3 triEdgesB  = triPointsB.bcab - triPointsB;
+                float3     triNormalA = PointRayTriangle.PlaneUnnormalHighPrecisionFromPoints(in triPointsA);
+                float3     triNormalB = PointRayTriangle.PlaneUnnormalHighPrecisionFromPoints(in triPointsB);
+                simdFloat3 axes03     = simd.cross(triEdgesA.a, triEdgesB);
+                axes03.d              = triNormalA;
+                float4 results03      = SatAxes(in axes03, in triPointsA, in triPointsB);
+                if (math.any(results03 > 0f))
+                    return false;
+                simdFloat3 axes47 = simd.cross(triEdgesA.b, triEdgesB);
+                axes47.d          = triNormalB;
+                float4 results47  = SatAxes(in axes47, in triPointsA, in triPointsB);
+                if (math.any(results47 > 0f))
+                    return false;
+                simdFloat3 axes811    = simd.cross(triEdgesA.c, triEdgesB);
+                float4     results811 = SatAxes(in axes811, in triPointsA, in triPointsB);
+                if (math.any(results811 > 0f))
+                    return false;
+
+                // Todo: Find an early-out that can rule out non-coplanar triangles here.
+
+                // Triangles may be coplanar. Test planes formed by each edge normal.
+                simdFloat3 edgeNormalsA = simd.cross(triNormalA, triEdgesA);
+                if (math.any(SatAxes(in edgeNormalsA, in triPointsA, in triPointsB) > 0f))
+                    return false;
+                simdFloat3 edgeNormalsB = simd.cross(triNormalB, triEdgesB);
+                return !math.any(SatAxes(in edgeNormalsB, in triPointsA, in triPointsB) > 0f);
+            }
+
+            public static float3 GetSeparationAxis(int axisIndex, in simdFloat3 triPointsA, in simdFloat3 triPointsB)
+            {
+                float3 axis;
+                if ((axisIndex & 3) == 3)
+                {
+                    simdFloat3 points = axisIndex == 3 ? triPointsA : triPointsB;
+                    axis              = PointRayTriangle.PlaneUnnormalHighPrecisionFromPoints(in points);
+                }
+                else
+                {
+                    int    aEdgeIndex = axisIndex / 4;
+                    int    bEdgeIndex = axisIndex % 4;  // Assume this cannot be 3 due to branch above.
+                    float3 aEdge      = triPointsA[aEdgeIndex + 1] - triPointsA[aEdgeIndex];
+                    float3 bEdge      = triPointsB[bEdgeIndex + 1] - triPointsB[bEdgeIndex];
+                    axis              = math.cross(aEdge, bEdge);
+                }
+                axis = math.normalize(axis);
+                // Point the axis in the separating direction
+                float4 dotsA = simd.dot(triPointsA, axis);
+                float4 dotsB = simd.dot(triPointsB, axis);
+                return math.select(-axis, axis, math.cmin(dotsB) - math.cmax(dotsA) >= math.cmin(dotsA) - math.cmax(dotsB));
+            }
+
+            static float4 SatAxes(in simdFloat3 axes, in simdFloat3 triPointsA, in simdFloat3 triPointsB)
+            {
+                float4 dotsAPointA = simd.dot(axes, triPointsA.a);
+                float4 dotsAPointB = simd.dot(axes, triPointsA.b);
+                float4 dotsAPointC = simd.dot(axes, triPointsA.c);
+                float4 minDotsA    = math.min(math.min(dotsAPointA, dotsAPointB), dotsAPointC);
+                float4 maxDotsA    = math.max(math.max(dotsAPointA, dotsAPointB), dotsAPointC);
+                float4 dotsBPointA = simd.dot(axes, triPointsB.a);
+                float4 dotsBPointB = simd.dot(axes, triPointsB.b);
+                float4 dotsBPointC = simd.dot(axes, triPointsB.c);
+                float4 minDotsB    = math.min(math.min(dotsBPointA, dotsBPointB), dotsBPointC);
+                float4 maxDotsB    = math.max(math.max(dotsBPointA, dotsBPointB), dotsBPointC);
+                return math.max(minDotsB - maxDotsA, minDotsA - maxDotsB);
+            }
+
+            // The concept here is similar to BoxTriangle casted SAT where we solve for the point in which at least one axis is 0 and no axis is positive.
+            public static bool CastAllAxes(in simdFloat3 triPointsA, in simdFloat3 triPointsB, float3 castDisplacement, out float fraction)
+            {
+                simdFloat3 triEdgesA  = triPointsA.bcab - triPointsA;
+                simdFloat3 triEdgesB  = triPointsB.bcab - triPointsB;
+                float3     triNormalA = PointRayTriangle.PlaneUnnormalHighPrecisionFromPoints(in triPointsA);
+                float3     triNormalB = PointRayTriangle.PlaneUnnormalHighPrecisionFromPoints(in triPointsB);
+                simdFloat3 axes03     = simd.cross(triEdgesA.a, triEdgesB);
+                axes03.d              = triNormalA;
+                SatCastAxes(in axes03,  in triPointsA, in triPointsB, castDisplacement, out float4 minFraction03,  out float4 maxFraction03);
+                simdFloat3 axes47 = simd.cross(triEdgesA.b, triEdgesB);
+                axes47.d          = triNormalB;
+                SatCastAxes(in axes47,  in triPointsA, in triPointsB, castDisplacement, out float4 minFraction47,  out float4 maxFraction47);
+                simdFloat3 axes811 = simd.cross(triEdgesA.c, triEdgesB);
+                SatCastAxes(in axes811, in triPointsA, in triPointsB, castDisplacement, out float4 minFraction811, out float4 maxFraction811);
+                if (true)  // Todo: Define a possibly-coplanar metric here.
+                {
+                    // Triangles may be coplanar. Test planes formed by each edge normal.
+                    simdFloat3 edgeNormalsA = simd.cross(triNormalA, triEdgesA);
+                    SatCastAxes(in edgeNormalsA, in triPointsA, in triPointsB, castDisplacement, out float4 minFractionEdgesA, out float4 maxFractionEdgesA);
+                    simdFloat3 edgeNormalsB = simd.cross(triNormalB, triEdgesB);
+                    SatCastAxes(in edgeNormalsB, in triPointsA, in triPointsB, castDisplacement, out float4 minFractionEdgesB, out float4 maxFractionEdgesB);
+                    minFraction811 = math.max(math.max(minFractionEdgesA, minFractionEdgesB), minFraction811);
+                    maxFraction811 = math.min(math.min(maxFractionEdgesA, maxFractionEdgesB), maxFraction811);
+                }
+                float min = math.cmax(math.max(math.max(minFraction03, minFraction47), minFraction811));
+                float max = math.cmin(math.min(math.min(maxFraction03, maxFraction47), maxFraction811));
+                fraction  = min;
+                return min > 0f && min <= math.min(max, 1f);
+            }
+
+            static void SatCastAxes(in simdFloat3 axes, in simdFloat3 triPointsA, in simdFloat3 triPointsB, float3 castDisplacement, out float4 minFraction, out float4 maxFraction)
+            {
+                float4 dotsAPointA        = simd.dot(axes, triPointsA.a);
+                float4 dotsAPointB        = simd.dot(axes, triPointsA.b);
+                float4 dotsAPointC        = simd.dot(axes, triPointsA.c);
+                float4 minDotsA           = math.min(math.min(dotsAPointA, dotsAPointB), dotsAPointC);
+                float4 maxDotsA           = math.max(math.max(dotsAPointA, dotsAPointB), dotsAPointC);
+                float4 dotsBPointA        = simd.dot(axes, triPointsB.a);
+                float4 dotsBPointB        = simd.dot(axes, triPointsB.b);
+                float4 dotsBPointC        = simd.dot(axes, triPointsB.c);
+                float4 minDotsB           = math.min(math.min(dotsBPointA, dotsBPointB), dotsBPointC);
+                float4 maxDotsB           = math.max(math.max(dotsBPointA, dotsBPointB), dotsBPointC);
+                float4 castProjections    = simd.dot(axes, castDisplacement);
+                float4 maxAToMinB         = (minDotsB - maxDotsA) / castProjections;
+                float4 minAToMaxB         = (maxDotsB - minDotsA) / castProjections;
+                bool4  castOrthogonal     = castProjections == 0f;
+                float4 orthogonalFraction = math.select(float.MaxValue, float.MinValue, (minDotsB <= maxDotsA) & (maxDotsB >= minDotsA));
+                minFraction               = math.select(math.min(minAToMaxB, maxAToMinB), orthogonalFraction, castOrthogonal);
+                maxFraction               = math.select(math.max(minAToMaxB, maxAToMinB), -orthogonalFraction, castOrthogonal);
+            }
         }
     }
 }
