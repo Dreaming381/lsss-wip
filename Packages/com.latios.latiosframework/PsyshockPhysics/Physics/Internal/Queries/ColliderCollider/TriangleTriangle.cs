@@ -1,5 +1,7 @@
+using System.Runtime.CompilerServices;
 using Latios.Calci;
 using Unity.Burst;
+using Unity.Burst.CompilerServices;
 using Unity.Mathematics;
 
 namespace Latios.Psyshock
@@ -25,7 +27,27 @@ namespace Latios.Psyshock
                                           in RigidTransform bTransform,
                                           float maxDistance)
         {
-            return DistanceBetween(in triangleA, in aTransform, in triangleB, in bTransform, maxDistance, out _);
+            var triPointsB = triangleB.AsSimdFloat3();
+            if (PointRayTriangle.TryGetDegenerateSegmentAndFeatureCodes(in triPointsB, out var segmentB, out _))
+                return CapsuleTriangle.WithinDistance(in triangleA, in aTransform, in segmentB, in bTransform, maxDistance);
+            var triPointsA = triangleA.AsSimdFloat3();
+            if (PointRayTriangle.TryGetDegenerateSegmentAndFeatureCodes(in triPointsA, out var segmentA, out _))
+                return CapsuleTriangle.WithinDistance(in triangleB, in bTransform, in segmentA, in aTransform, maxDistance);
+            var shiftedTriPointsA = triPointsA - triPointsA.a;
+            var bInATransform     = math.InverseTransformFast(in aTransform, in bTransform);
+            var triPointsBinA     = simd.transform(bInATransform, triPointsB) - triPointsA.a;
+
+            var sat = SAT.TestAllAxes(in shiftedTriPointsA, in triPointsBinA);
+            sat.LargestAxisAndIndex(out float separation, out int separationAxisIndex);
+            if (separation > maxDistance)
+                return false;
+            if (separation >= 0f)
+                return TriangleTriangleDistanceSeparated(in shiftedTriPointsA, triPointsBinA, maxDistance, out _, true);
+
+            var separationAxis = SAT.GetSeparationAxis(separationAxisIndex, in shiftedTriPointsA, in triPointsBinA);
+            var bShift         = -separation * separationAxis;
+            TriangleTriangleDistanceSeparated(in shiftedTriPointsA, triPointsBinA + bShift, float.MaxValue, out var localResult, true);
+            return localResult.distance + separation <= maxDistance;
         }
 
         public static bool DistanceBetween(in TriangleCollider triangleA,
@@ -35,24 +57,60 @@ namespace Latios.Psyshock
                                            float maxDistance,
                                            out ColliderDistanceResult result)
         {
-            // Todo: SAT algorithm similar to box vs box.
-            var bInATransform = math.mul(math.inverse(aTransform), bTransform);
-            var gjkResult     = GjkEpa.DoGjkEpa(triangleA, triangleB, in bInATransform);
-            var featureCodeA  = PointRayTriangle.FeatureCodeFromGjk(gjkResult.simplexAVertexCount, gjkResult.simplexAVertexA, gjkResult.simplexAVertexB);
-            var featureCodeB  = PointRayTriangle.FeatureCodeFromGjk(gjkResult.simplexBVertexCount, gjkResult.simplexBVertexA, gjkResult.simplexBVertexB);
-            result            = InternalQueryTypeUtilities.BinAResultToWorld(new ColliderDistanceResultInternal
+            var triPointsB = triangleB.AsSimdFloat3();
+            if (PointRayTriangle.TryGetDegenerateSegmentAndFeatureCodes(in triPointsB, out var segmentB, out var segmentToTriangleFeatureCodesB))
             {
-                distance  = gjkResult.distance,
-                hitpointA = gjkResult.hitpointOnAInASpace,
-                hitpointB = gjkResult.hitpointOnBInASpace,
-                normalA   = PointRayTriangle.TriangleNormalFromFeatureCode(featureCodeA, in triangleA, -gjkResult.normalizedOriginToClosestCsoPoint),
-                normalB   =
-                    math.rotate(bInATransform.rot, PointRayTriangle.TriangleNormalFromFeatureCode(featureCodeB, in triangleB, gjkResult.normalizedOriginToClosestCsoPoint)),
-                featureCodeA = featureCodeA,
-                featureCodeB = featureCodeB
-            }, aTransform);
-            GjkEpa.ValidateGjkEpa(triangleA, in aTransform, triangleB, in bTransform, in result, result.distance <= maxDistance);
-            return result.distance <= maxDistance;
+                bool segmentHit     = CapsuleTriangle.DistanceBetween(in triangleA, in aTransform, in segmentB, in bTransform, maxDistance, out result);
+                result.featureCodeB = (ushort)segmentToTriangleFeatureCodesB[math.min(result.featureCodeB, 2)];
+                return segmentHit;
+            }
+
+            var triPointsA = triangleA.AsSimdFloat3();
+            if (PointRayTriangle.TryGetDegenerateSegmentAndFeatureCodes(in triPointsA, out var segmentA, out var segmentToTriangleFeatureCodesA))
+            {
+                bool segmentHit     = CapsuleTriangle.DistanceBetween(in triangleB, in bTransform, in segmentA, in aTransform, maxDistance, out result);
+                result              = result.ToFlipped();
+                result.featureCodeA = (ushort)segmentToTriangleFeatureCodesA[math.min(result.featureCodeA, 2)];
+                return segmentHit;
+            }
+
+            var shiftedTriPointsA = triPointsA - triPointsA.a;
+            var bInATransform     = math.InverseTransformFast(in aTransform, in bTransform);
+            var triPointsBinA     = simd.transform(bInATransform, triPointsB) - triPointsA.a;
+
+            var sat = SAT.TestAllAxes(in shiftedTriPointsA, in triPointsBinA);
+            sat.LargestAxisAndIndex(out float separation, out int separationAxisIndex);
+            if (separation > maxDistance)
+            {
+                result = default;
+                return false;
+            }
+            var                            separationAxis = SAT.GetSeparationAxis(separationAxisIndex, in shiftedTriPointsA, in triPointsBinA);
+            ColliderDistanceResultInternal localResult;
+            if (separation >= 0f)
+            {
+                bool hit = TriangleTriangleDistanceSeparated(in shiftedTriPointsA, triPointsBinA, maxDistance, out localResult);
+                if (!hit)
+                {
+                    result = default;
+                    return false;
+                }
+            }
+            else
+            {
+                var bShift = -separation * separationAxis;
+                TriangleTriangleDistanceSeparated(in shiftedTriPointsA, triPointsBinA + bShift, float.MaxValue, out localResult);
+                localResult.hitpointB -= bShift;
+                localResult.distance  += separation;
+            }
+            localResult.normalA             = PointRayTriangle.TriangleNormalFromFeatureCode(localResult.featureCodeA, in shiftedTriPointsA, separationAxis);
+            float3 pierceDirectionInBSpace  = math.InverseRotateFast(bInATransform.rot, -separationAxis);
+            float3 normalBInBSpace          = PointRayTriangle.TriangleNormalFromFeatureCode(localResult.featureCodeB, in triPointsB, pierceDirectionInBSpace);
+            localResult.normalB             = math.rotate(bInATransform.rot, normalBInBSpace);
+            localResult.hitpointA          += triangleA.pointA;
+            localResult.hitpointB          += triangleA.pointA;
+            result                          = InternalQueryTypeUtilities.BinAResultToWorld(in localResult, aTransform);
+            return localResult.distance <= maxDistance;
         }
 
         public static bool ColliderCast(in TriangleCollider triangleToCast,
@@ -78,6 +136,13 @@ namespace Latios.Psyshock
             var casterHitTransform  = castStart;
             casterHitTransform.pos += castDisplacement * fraction;
             DistanceBetween(in triangleToCast, in casterHitTransform, in targetTriangle, in targetTriangleTransform, float.MaxValue, out var distanceResult);
+
+            // If we cast a triangle oriented parallel to its target, the hit doesn't really know which side the triangle normals should be oriented.
+            // Correct these based on the cast directions.
+            if (distanceResult.featureCodeA == 0x8000 && math.dot(distanceResult.normalA, castDisplacement) < 0f)
+                distanceResult.normalA = -distanceResult.normalA;
+            if (distanceResult.featureCodeB == 0x8000 && math.dot(distanceResult.normalB, castDisplacement) > 0f)
+                distanceResult.normalB = -distanceResult.normalB;
 
             result = new ColliderCastResult
             {
@@ -458,6 +523,187 @@ namespace Latios.Psyshock
                 minFraction               = math.select(math.min(minAToMaxB, maxAToMinB), orthogonalFraction, castOrthogonal);
                 maxFraction               = math.select(math.max(minAToMaxB, maxAToMinB), -orthogonalFraction, castOrthogonal);
             }
+        }
+
+        // We use this separated path both to handle overlapping and separated queries. For overlapping, we use the SAT to separate them first, then run this algorithm.
+        private static bool TriangleTriangleDistanceSeparated(in simdFloat3 triPointsA,
+                                                              simdFloat3 triPointsB,
+                                                              float maxDistance,
+                                                              out ColliderDistanceResultInternal result,
+                                                              bool distanceOnly = false)
+        {
+            simdFloat3 triEdgesB = triPointsB.bcab - triPointsB;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            float4 EdgeEdgeDistanceSqs(float3 startA, float3 edgeA, float3 nonEdgeVertexA, out bool absoluteClosestFound)
+            {
+                // Optimized implementation of SegmentSegment that filters out endpoints and doesn't bother with normal directions.
+                simdFloat3 axis                 = simd.cross(edgeA, triEdgesB);
+                float4     axisLengthSq         = simd.lengthsq(axis);
+                simdFloat3 startAToStartB       = triPointsB - startA;
+                float4     fractionAlongAScaled = simd.dot(simd.cross(startAToStartB, triEdgesB), axis);
+                // Unlike SegmentSegment, we assume that there was no clamping. So we can just find edgeB's intersection against edgeA x axis plane.
+                float4 fractionAlongBScaled  = simd.dot(simd.cross(startAToStartB, edgeA), axis);
+                float4 separation            = simd.dot(startAToStartB, axis);
+                bool4  isValid               = axisLengthSq > PointRaySphere.kUnmeasurableLengthSqThreshold;
+                isValid                     &= (fractionAlongAScaled > 0f) & (fractionAlongAScaled < axisLengthSq);
+                isValid                     &= (fractionAlongBScaled > 0f) & (fractionAlongBScaled < axisLengthSq);
+
+                // The cross product axis can have some amount of tilt error, which is especially prominent when the edges are nearly parallel.
+                // The easy-to-reason-about error is that the tilt will underestimate by 1 - cos(tiltError).
+                // However, we are projecting the startAToStartB onto the axis, which only accurately reflects the separation when the axis is truly perpendicular
+                // to both edges. When there's a tilt error, the edges leak into this projection by a factor of (distanceAlongA + distanceAlongB) * sin(tiltError).
+                // The leak produces a much larger error. The derivative of sin(x) at x = 0 is 1, and the tiltError will be small because it is an error. Thus we
+                // can approximate this error as (distanceAlongA + distanceAlongB) * tiltError. However, we can simply project those edges on the tilted axis
+                // along the distances to get the error. And since that's the error, that's also the correction needed for the squared distance.
+                float4 axisDotEdgeA     = simd.dot(axis, edgeA);
+                float4 axisDotEdgeB     = simd.dot(axis, triEdgesB);
+                float4 scaledTiltError  = fractionAlongAScaled * axisDotEdgeA - fractionAlongBScaled * axisDotEdgeB;
+                separation             -= scaledTiltError / axisLengthSq;
+                float4 distanceSq       = separation * separation / axisLengthSq;
+
+                float  edgeALengthSq               = math.lengthsq(edgeA);
+                float4 edgeBLengthSq               = simd.lengthsq(triEdgesB);
+                float4 parallelRefinementThreshold = 2f * math.EPSILON * edgeALengthSq * edgeBLengthSq;
+                bool4  needsRefinement             = axisLengthSq < parallelRefinementThreshold;
+                if (Hint.Unlikely(math.any(needsRefinement & isValid)))
+                {
+                    simdFloat3 edgeAWide      = new simdFloat3(edgeA);
+                    simdFloat3 closestOnA     = startA + edgeAWide * (fractionAlongAScaled / axisLengthSq);
+                    float4     fractionAlongB = math.saturate(simd.dot(closestOnA - triPointsB, triEdgesB) / edgeBLengthSq);
+                    simdFloat3 closestOnB     = triPointsB + triEdgesB * fractionAlongB;
+                    float4     fractionAlongA = math.saturate(simd.dot(closestOnB - startA, edgeAWide) / edgeALengthSq);
+                    closestOnA                = startA + edgeAWide * fractionAlongA;
+                    distanceSq                = math.select(distanceSq, simd.distancesq(closestOnA, closestOnB), needsRefinement);
+                }
+
+                bool4 possiblyClosestFound = isValid & !needsRefinement & (separation != 0f);
+                absoluteClosestFound       = false;
+                if (math.any(possiblyClosestFound))
+                {
+                    // Because of the possible axis error, we compare how much each nonEdgeVertex swings via the axis error along the axis direction
+                    // vs how far away the nonEdgeVertex is from the edge along the axis direction.
+                    simdFloat3 edgeBStartsToNonEdgeVertex  = triPointsB.cabc - triPointsB;
+                    float4     nonEdgeVertexAAlongAxis     = math.chgsign(simd.dot(axis, nonEdgeVertexA - startA), separation);
+                    float4     nonEdgeVertexBAlongAxis     = math.chgsign(simd.dot(axis, edgeBStartsToNonEdgeVertex), separation);
+                    float      nonEdgeVertexAAlongEdgeA    = math.dot(edgeA, nonEdgeVertexA - startA);
+                    float4     nonEdgeVertexBAlongEdgeB    = simd.dot(triEdgesB, edgeBStartsToNonEdgeVertex);
+                    bool4      nonEdgeVertexAIsAway        = math.abs(nonEdgeVertexAAlongEdgeA * axisDotEdgeA) < math.abs(nonEdgeVertexAAlongAxis) * edgeALengthSq;
+                    bool4      nonEdgeVertexBIsAway        = math.abs(nonEdgeVertexBAlongEdgeB * axisDotEdgeB) < math.abs(nonEdgeVertexBAlongAxis) * edgeBLengthSq;
+                    bool4      closestFound                = (nonEdgeVertexAAlongAxis <= 0f) & (nonEdgeVertexBAlongAxis >= 0f);
+                    closestFound                          &= nonEdgeVertexAIsAway & nonEdgeVertexBIsAway & possiblyClosestFound;
+                    absoluteClosestFound                   = math.any(closestFound);
+                }
+
+                return math.select(float.MaxValue, distanceSq, isValid);
+            }
+
+            // Test and reduce edge pairs
+            float4 edgeDistSqAB = EdgeEdgeDistanceSqs(triPointsA.a, triPointsA.b - triPointsA.a, triPointsA.c, out bool absoluteClosestFoundAB);
+            float4 edgeDistSqBC = EdgeEdgeDistanceSqs(triPointsA.b, triPointsA.c - triPointsA.b, triPointsA.a, out bool absoluteClosestFoundBC);
+            float4 edgeDistSqCA = EdgeEdgeDistanceSqs(triPointsA.c, triPointsA.a - triPointsA.c, triPointsA.b, out bool absoluteClosestFoundCA);
+
+            bool4  bcBeatsAb       = edgeDistSqBC < edgeDistSqAB;
+            float4 edgesBestDistSq = math.select(edgeDistSqAB, edgeDistSqBC, bcBeatsAb);
+            int4   edgesBestCodes  = math.select(int4.zero, 4, bcBeatsAb);
+            bool4  caWins          = edgeDistSqCA < edgesBestDistSq;
+            edgesBestDistSq = math.select(edgesBestDistSq, edgeDistSqCA, caWins);
+            edgesBestCodes  = math.select(edgesBestCodes, 8, caWins);
+            float bestEdgeDistSq             = math.cmin(edgesBestDistSq);
+            bool  absoluteClosestFoundIsEdge = absoluteClosestFoundAB | absoluteClosestFoundBC | absoluteClosestFoundCA;
+
+            // Vertices against opposing shapes unless we know we have found the edge already.
+            float      bestVertexDistSq     = float.MaxValue;
+            float4     verticesBestDistSq   = float.MaxValue;
+            simdFloat3 verticesClosestA     = default;
+            simdFloat3 verticesClosestB     = default;
+            int4       verticesFeatureCodeA = default;
+            int4       verticesFeatureCodeB = default;
+            if (!absoluteClosestFoundIsEdge)
+            {
+                float4 pointsAOnBDistSq =
+                    PointRayTriangle.Points4TriangleDistanceSqNonDenegerate(in triPointsA, in triPointsB, out simdFloat3 hitpointsOnB, out int4 featureCodesB);
+                float4 pointsBOnADistSq =
+                    PointRayTriangle.Points4TriangleDistanceSqNonDenegerate(in triPointsB, in triPointsA, out simdFloat3 hitpointsOnA, out int4 featureCodesA);
+                bool4 bOnAIsBetter = pointsBOnADistSq <= pointsAOnBDistSq;
+                verticesBestDistSq   = math.select(pointsAOnBDistSq, pointsBOnADistSq, bOnAIsBetter);
+                verticesClosestA     = simd.select(triPointsA, hitpointsOnA, bOnAIsBetter);
+                verticesClosestB     = simd.select(hitpointsOnB, triPointsB, bOnAIsBetter);
+                verticesFeatureCodeA = math.select(new int4(0, 1, 2, 0), featureCodesA, bOnAIsBetter);
+                verticesFeatureCodeB = math.select(featureCodesB, new int4(0, 1, 2, 0), bOnAIsBetter);
+
+                bestVertexDistSq = math.cmin(verticesBestDistSq);
+            }
+
+            // If we couldn't find a good result, return early. Note that the vertex path can detect penetration if its squared distance is 0, so we have to ensure it is above that.
+            if (math.min(bestEdgeDistSq, bestVertexDistSq) > math.max(0, maxDistance * math.abs(maxDistance)))
+            {
+                result = default;
+                return false;
+            }
+
+            float  distSq;
+            float3 closestOnA, closestOnB;
+            ushort featureCodeA, featureCodeB;
+
+            if (bestVertexDistSq <= bestEdgeDistSq)
+            {
+                distSq = bestVertexDistSq;
+                if (distanceOnly)
+                {
+                    result          = default;
+                    result.distance = math.sqrt(distSq);
+                    return result.distance <= maxDistance;
+                }
+                int bestLane = math.tzcnt(math.bitmask(bestVertexDistSq == verticesBestDistSq));
+
+                closestOnA   = verticesClosestA[bestLane];
+                closestOnB   = verticesClosestB[bestLane];
+                featureCodeA = (ushort)verticesFeatureCodeA[bestLane];
+                featureCodeB = (ushort)verticesFeatureCodeB[bestLane];
+            }
+            else
+            {
+                distSq = bestEdgeDistSq;
+                if (distanceOnly)
+                {
+                    result          = default;
+                    result.distance = math.sqrt(distSq);
+                    return result.distance <= maxDistance;
+                }
+
+                int bLane = math.tzcnt(math.bitmask(bestEdgeDistSq == edgesBestDistSq));
+                int aLane = edgesBestCodes[bLane] / 4;
+                featureCodeA = (ushort)(0x4000 + aLane);
+                featureCodeB = (ushort)(0x4000 + bLane);
+                float3 startA               = triPointsA[aLane];
+                float3 endA                 = triPointsA[aLane + 1];
+                float3 edgeA                = endA - startA;
+                float3 startB               = triPointsB[bLane];
+                float3 endB                 = triPointsB[bLane + 1];
+                float3 edgeB                = endB - startB;
+                float3 axis                 = math.cross(edgeA, edgeB);
+                float  axisLengthSq         = math.lengthsq(axis);
+                float3 startAToStartB       = startB - startA;
+                float  fractionAlongAScaled = math.dot(math.cross(startAToStartB, edgeB), axis);
+                closestOnA = startA + edgeA * (fractionAlongAScaled / axisLengthSq);
+                float                         edgeBLengthSq  = math.lengthsq(edgeB);
+                float                         fractionAlongB = math.saturate(math.dot(closestOnA - startB, edgeB) / edgeBLengthSq);
+                closestOnB = startB + edgeB * fractionAlongB;
+                float                         edgeALengthSq  = math.lengthsq(edgeA);
+                float                         fractionAlongA = math.saturate(math.dot(closestOnB - startA, edgeA) / edgeALengthSq);
+                closestOnA = startA + edgeA * fractionAlongA;
+            }
+
+            result = new ColliderDistanceResultInternal
+            {
+                hitpointA    = closestOnA,
+                hitpointB    = closestOnB,
+                distance     = math.sqrt(distSq),
+                featureCodeA = featureCodeA,
+                featureCodeB = featureCodeB,
+            };
+            return result.distance <= maxDistance;
         }
     }
 }

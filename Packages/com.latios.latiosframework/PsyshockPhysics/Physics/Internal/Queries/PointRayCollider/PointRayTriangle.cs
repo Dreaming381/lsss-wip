@@ -702,7 +702,7 @@ namespace Latios.Psyshock
                     mathex.GetDualPerpendicularNormalized(longestEdge, out var result, out _);
                     return result;
                 }
-                return math.select(planeNormal, -planeNormal, math.dot(planeNormal, csoOutwardDir) < 0f);
+                return math.chgsign0Positive(planeNormal, math.dot(planeNormal, csoOutwardDir));
             }
             var outwardNormals = simd.normalizesafe(simd.cross(planeNormal, displacements));
             if (featureCode < 0x4000)
